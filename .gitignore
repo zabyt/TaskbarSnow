@@ -1,0 +1,6 @@
+/.vs/
+/x64/
+/TaskbarSnow.exe
+*.obj
+*.pdb
+*.dmp
