@@ -493,12 +493,14 @@ static std::wstring ClassOf(HWND h)
 
 struct App
 {
+    struct DisplayArea { RECT bounds = {}, work = {}; };
     float S = 1;
     int step = 4;
     RECT screen = {}, work = {};
     HWND control = nullptr, overlay = nullptr;
     Gfx gfx;
-    SurfacePtr floor;
+    std::vector<DisplayArea> displays;
+    std::vector<SurfacePtr> floors;
     std::map<HWND, SurfacePtr> windows;
     std::vector<SurfacePtr> surfaces;
     std::vector<std::unique_ptr<Ball>> balls;
@@ -521,6 +523,7 @@ struct App
     float turbulence = 0, temperature = 0, wetness = 0;
     int snowLevel = 1, windLevel = 1, windSide = 0, realismLevel = 2, weatherPreset = 0;
     bool randomBlizzards = false, paused = false, hidden = false, meltEnabled = true, dayNight = true, windEnabled = true;
+    bool layoutDirty = false;
     bool reduceMotion = false, photoMode = false, gpuParticles = false, recording = false, replaying = false;
     bool avalancheMode = true, snowmanMode = false, batterySaver = false, touchMode = true, auroraEnabled = true, moonEnabled = true;
     WeatherMode weatherMode = WeatherMode::Snow;
@@ -609,47 +612,95 @@ struct App
         screen = { GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
                    GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
                    GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
-        RECT allWork = { LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN };
+        displays.clear();
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL
         {
             MONITORINFO info = { sizeof(info) };
             if (GetMonitorInfoW(monitor, &info))
-            {
-                RECT& result = *(RECT*)data;
-                if (result.left == LONG_MAX) result = info.rcWork;
-                else UnionRect(&result, &result, &info.rcWork);
-            }
+                ((App*)data)->displays.push_back({ info.rcMonitor, info.rcWork });
             return TRUE;
-        }, (LPARAM)&allWork);
-        work = allWork.left == LONG_MAX ? screen : allWork;
+        }, (LPARAM)this);
+        work = screen;
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&start);
         POINT cursor;
         if (GetCursorPos(&cursor)) lastX = (float)cursor.x;
 
-        int w = work.right - work.left, h = work.bottom - work.top;
+        int w = screen.right - screen.left, h = screen.bottom - screen.top;
         overlay = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
                                   WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                                  OverlayClass, L"", WS_POPUP, work.left, work.top, w, h,
+                                  OverlayClass, L"", WS_POPUP, screen.left, screen.top, w, h,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!overlay) throw std::runtime_error("Could not create the overlay window");
         SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
         gfx.Init(overlay, w, h);
         ShowWindow(overlay, SW_SHOWNOACTIVATE);
 
-        floor = std::make_shared<Surface>();
-        Shape(*floor, w, 1.0f);
-        snowScratch.reserve(floor->Count());
-        floor->left = (float)work.left; floor->y = (float)work.bottom;
-        std::fill(floor->visible.begin(), floor->visible.end(), 1);
-        surfaces.push_back(floor);
+        floors.clear();
+        for (const DisplayArea& display : displays)
+        {
+            auto segment = std::make_shared<Surface>();
+            int width = display.bounds.right - display.bounds.left;
+            Shape(*segment, width, 1.0f);
+            segment->left = (float)display.bounds.left;
+            segment->y = (float)display.work.bottom;
+            std::fill(segment->visible.begin(), segment->visible.end(), 1);
+            floors.push_back(segment);
+            surfaces.push_back(segment);
+            snowScratch.reserve(max(snowScratch.capacity(), (size_t)segment->Count()));
+        }
 
         for (int i = 0; i < FlakeLevels[snowLevel]; i++)
         {
             Flake f; Reset(f);
-            f.y = work.top + Rnd() * h;
+            f.y = screen.top + Rnd() * h;
             flakes.push_back(f);
         }
+    }
+
+    void RefreshLayout()
+    {
+        layoutDirty = false;
+        RECT previous = screen;
+        screen = { GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                   GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                   GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        displays.clear();
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL
+        {
+            MONITORINFO info = { sizeof(info) };
+            if (GetMonitorInfoW(monitor, &info))
+                ((App*)data)->displays.push_back({ info.rcMonitor, info.rcWork });
+            return TRUE;
+        }, (LPARAM)this);
+        work = screen;
+        for (auto& b : balls) DestroyWindow(b->grip);
+        balls.clear(); held = rolling = nullptr;
+        surfaces.clear(); floors.clear(); windows.clear();
+        flakes.clear(); chunks.clear(); puffs.clear(); marks.clear(); icicles.clear();
+        if (overlay) DestroyWindow(overlay);
+        gfx.Release();
+        int w = screen.right - screen.left, h = screen.bottom - screen.top;
+        overlay = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
+                                  WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, OverlayClass, L"", WS_POPUP,
+                                  screen.left, screen.top, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!overlay) throw std::runtime_error("Could not recreate the overlay window");
+        SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
+        gfx.Init(overlay, w, h);
+        ShowWindow(overlay, hidden ? SW_HIDE : SW_SHOWNOACTIVATE);
+        for (const DisplayArea& display : displays)
+        {
+            auto segment = std::make_shared<Surface>();
+            Shape(*segment, display.bounds.right - display.bounds.left, 1.0f);
+            segment->left = (float)display.bounds.left; segment->y = (float)display.work.bottom;
+            std::fill(segment->visible.begin(), segment->visible.end(), 1);
+            floors.push_back(segment); surfaces.push_back(segment);
+        }
+        int wanted = FlakeLevels[snowLevel];
+        for (int i = 0; i < wanted; i++) { Flake f; Reset(f); f.y = screen.top + Rnd() * h; flakes.push_back(f); }
+        lastScan = -1;
+        last = Now();
+        (void)previous;
     }
 
     // ---------- surfaces ----------
@@ -674,6 +725,26 @@ struct App
     int Col(const Surface& s, float x) { return max(0, min(s.Count() - 1, (int)((x - s.left) / step + 0.5f))); }
     bool Over(const Surface& s, float x) { return x >= s.left && x <= s.left + s.width && s.visible[Col(s, x)]; }
 
+    bool IsFloor(const SurfacePtr& surface) const
+    {
+        return std::find(floors.begin(), floors.end(), surface) != floors.end();
+    }
+
+    SurfacePtr FloorAt(float x)
+    {
+        for (const auto& surface : floors)
+            if (Over(*surface, x)) return surface;
+        if (floors.empty()) return nullptr;
+        SurfacePtr closest = floors.front();
+        float distance = fabsf(x - (closest->left + closest->width * 0.5f));
+        for (const auto& surface : floors)
+        {
+            float nextDistance = fabsf(x - (surface->left + surface->width * 0.5f));
+            if (nextDistance < distance) { closest = surface; distance = nextDistance; }
+        }
+        return closest;
+    }
+
     float Top(const Surface& s, float x)
     {
         float at = Clamp((x - s.left) / step, 0, (float)(s.Count() - 1));
@@ -683,11 +754,12 @@ struct App
 
     SurfacePtr Below(float x, float from)
     {
-        SurfacePtr best = floor;
-        float bestTop = Top(*floor, x);
+        SurfacePtr best = FloorAt(x);
+        if (!best) return nullptr;
+        float bestTop = Top(*best, x);
         for (auto& s : surfaces)
         {
-            if (s == floor || !Over(*s, x)) continue;
+            if (IsFloor(s) || !Over(*s, x)) continue;
             float t = Top(*s, x);
             if (t >= from && t < bestTop) { best = s; bestTop = t; }
         }
@@ -770,7 +842,7 @@ struct App
         surfaces.clear();
         for (auto& pair : windows) pair.second->seen = false;
         EnumWindows(ScanProc, (LPARAM)&scan);
-        surfaces.push_back(floor);
+        for (const auto& segment : floors) surfaces.push_back(segment);
         for (auto it = windows.begin(); it != windows.end();)
         {
             if (it->second->seen) { ++it; continue; }
@@ -846,7 +918,9 @@ struct App
     // ---------- flakes and pieces ----------
     void Reset(Flake& f)
     {
-        f.x = work.left + Rnd() * (work.right - work.left); f.y = work.top - 5 - Rnd() * 60; f.push = 0;
+        const DisplayArea& display = displays[Pick((int)displays.size())];
+        f.x = display.bounds.left + Rnd() * (display.bounds.right - display.bounds.left);
+        f.y = display.bounds.top - 5 - Rnd() * 60; f.push = 0;
         if (weatherMode == WeatherMode::Rain) f.kind = 5;
         else if (weatherMode == WeatherMode::FreezingRain) f.kind = 6;
         else f.kind = Pick(5);
@@ -857,14 +931,17 @@ struct App
     void AddChunk(float x, float y, float vx, float vy, float r, float snow, float life)
     {
         if (chunks.size() >= 1200) chunks.erase(chunks.begin());
-        chunks.push_back({ Clamp(x, work.left + 3.0f, work.right - 3.0f), max(work.top + 3.0f, y),
+        SurfacePtr floor = FloorAt(x);
+        if (!floor) return;
+        chunks.push_back({ Clamp(x, floor->left + 3.0f, floor->left + floor->width - 3.0f), max(screen.top + 3.0f, y),
                            vx, vy, r, 0, life * (0.7f + Rnd() * 0.5f), snow, 0, false });
     }
 
     void AddSpill(float x, float y, float vx, float vy, float r, float snow)
     {
         if (chunks.size() >= 1200) chunks.erase(chunks.begin());
-        chunks.push_back({ x, max(work.top + 3.0f, y), vx, vy, r, 0, 4.0f + Rnd() * 3.0f, snow, 0, true });
+        if (!FloorAt(x)) return;
+        chunks.push_back({ x, max(screen.top + 3.0f, y), vx, vy, r, 0, 4.0f + Rnd() * 3.0f, snow, 0, true });
     }
 
     void AddPuff(float x, float y, float r)
@@ -885,9 +962,14 @@ struct App
             else c.vx = (wind * 0.5f + turbulence * fabsf(wind) * 0.25f) + (c.vx - wind * 0.5f) * drag;
             c.vy = c.vy * drag + 1000 * S * dt;
             c.x += c.vx * dt; c.y += c.vy * dt;
-            bool beyondEdge = c.spill && (c.x < work.left - c.r || c.x > work.right + c.r);
-            bool onScreen = !c.spill || (c.x >= work.left && c.x <= work.right);
-            if (!c.spill && (c.x < work.left + 2 || c.x > work.right - 2)) { c.vx = -c.vx * 0.4f; c.x = Clamp(c.x, work.left + 2.0f, work.right - 2.0f); }
+            SurfacePtr floor = FloorAt(c.x);
+            bool beyondEdge = !floor || (c.spill && (c.x < floor->left - c.r || c.x > floor->left + floor->width + c.r));
+            bool onScreen = !c.spill || floor != nullptr;
+            if (!c.spill && floor && (c.x < floor->left + 2 || c.x > floor->left + floor->width - 2))
+            {
+                c.vx = -c.vx * 0.4f;
+                c.x = Clamp(c.x, floor->left + 2.0f, floor->left + floor->width - 2.0f);
+            }
             bool done = c.age >= c.life || beyondEdge;
             if (c.vy > 0 && onScreen && !beyondEdge)
             {
@@ -947,12 +1029,17 @@ struct App
         if (reduceMotion) return;
         if (temperature < -0.15f && wetness > 0.2f && icicles.size() < 120 && Rnd() < dt * 0.08f)
         {
-            float x = work.left + Rnd() * (work.right - work.left);
-            SurfacePtr s = Below(x, work.top + 40 * S);
-            if (s && s != floor && Over(*s, x)) icicles.push_back({ x, Top(*s, x), (5 + Rnd() * 22) * S, 0 });
+            int displayIndex = displays.empty() ? -1 : Pick((int)displays.size());
+            float x = displayIndex < 0 ? (float)screen.left : (float)displays[displayIndex].bounds.left;
+            if (displayIndex >= 0) x += Rnd() * (displays[displayIndex].bounds.right - displays[displayIndex].bounds.left);
+            SurfacePtr s = Below(x, screen.top + 40 * S);
+            if (s && !IsFloor(s) && Over(*s, x)) icicles.push_back({ x, Top(*s, x), (5 + Rnd() * 22) * S, 0 });
         }
         if (weatherPreset == 3 && Rnd() < dt * 0.3f)
-            marks.push_back({ work.left + Rnd() * (work.right - work.left), work.bottom - 5 * S, (4 + Rnd() * 12) * S, 0, 8 });
+        {
+            SurfacePtr s = FloorAt((float)screen.left + Rnd() * (screen.right - screen.left));
+            if (s) marks.push_back({ s->left + Rnd() * s->width, s->y - 5 * S, (4 + Rnd() * 12) * S, 0, 8 });
+        }
     }
 
     void SpillEdges(float dt)
@@ -1089,7 +1176,11 @@ struct App
         return low;
     }
 
-    bool AtEdge(const Ball& b) { return b.x - b.r <= work.left + 1 || b.x + b.r >= work.right - 1 || b.y - b.r <= work.top + 1; }
+    bool AtEdge(const Ball& b)
+    {
+        SurfacePtr floor = FloorAt(b.x);
+        return !floor || b.x - b.r <= floor->left + 1 || b.x + b.r >= floor->left + floor->width - 1 || b.y - b.r <= screen.top + 1;
+    }
 
     // surface is null when the ball did not shatter on one
     void Break(Ball* target, SurfacePtr surface)
@@ -1105,9 +1196,10 @@ struct App
             float a = Rnd() * 6.283f, dist = sqrtf(Rnd()), speed = (60 + Rnd() * 240) * S, big = Rnd();
             float vx = cosf(a) * speed + b.vx * 0.3f, vy = sinf(a) * speed * 0.7f;
             if (surface) vy = -fabsf(vy) - Rnd() * 90 * S;
-            if (b.x - b.r <= work.left + 2) vx = fabsf(vx);
-            if (b.x + b.r >= work.right - 2) vx = -fabsf(vx);
-            if (b.y - b.r <= work.top + 2) vy = fabsf(vy);
+            SurfacePtr floor = FloorAt(b.x);
+            if (floor && b.x - b.r <= floor->left + 2) vx = fabsf(vx);
+            if (floor && b.x + b.r >= floor->left + floor->width - 2) vx = -fabsf(vx);
+            if (b.y - b.r <= screen.top + 2) vy = fabsf(vy);
             AddChunk(b.x + cosf(a) * dist * b.r, b.y + sinf(a) * dist * b.r, vx, vy,
                      (1.3f + big * big * big * 6) * S, inPieces / count, 1.6f);
         }
@@ -1165,7 +1257,7 @@ struct App
         for (auto& p : balls)
         {
             Ball* b = p.get();
-            if (b == held || b == rolling || !b->on || b->on == floor) continue;
+            if (b == held || b == rolling || !b->on || IsFloor(b->on)) continue;
             if (!b->on->alive || !Over(*b->on, b->x - b->on->dx)) { b->on = nullptr; continue; }
             if (fabsf(b->on->dx) / dt > 1500 * S || b->on->dy / dt > 900 * S)
             {
@@ -1498,10 +1590,11 @@ struct App
                 RGB(225, 235, 248), 1, 0, fog, fogDrift);
 
         HRESULT hr = gfx.Draw(frame, ground, sprites);
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)    // driver update etc.
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+            hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)    // driver update or device recovery
         {
             gfx.Release();
-            gfx.Init(overlay, (UINT)frame.view[0], (UINT)frame.view[1]);
+            gfx.Init(overlay, (UINT)(screen.right - screen.left), (UINT)(screen.bottom - screen.top));
         }
     }
 
@@ -1625,6 +1718,7 @@ struct App
     // ---------- one frame ----------
     void Tick()
     {
+        if (layoutDirty) RefreshLayout();
         double now = Now();
         float dt = Clamp((float)(now - last), 0.001f, 0.05f);
         last = now;
@@ -1684,7 +1778,7 @@ struct App
         UpdateEffects(dt);
         UpdateDecor(dt);
 
-        float decay = powf(0.95f, frames), width = (float)(work.right - work.left);
+        float decay = powf(0.95f, frames);
         size_t remainingFlakes = flakes.size();
         if (trimFlakes) removeFlakes.assign(remainingFlakes, 0);
         for (int i = (int)flakes.size() - 1; i >= 0; i--)
@@ -1698,9 +1792,8 @@ struct App
             f.x += (wind * (0.6f + f.kind * 0.12f) + f.push + wobble) * dt;
             f.y += sinf(f.phase * 0.71f) * (2 + f.kind) * S * dt;
             f.y += f.speed * (storm ? 2.6f : 1.0f) * dt;
-            if (f.x < work.left) f.x += width;
-            if (f.x >= work.right) f.x -= width;
-            if (f.y >= Top(*Below(f.x, before), f.x))
+            SurfacePtr floor = FloorAt(f.x);
+            if (!floor || f.y >= Top(*Below(f.x, before), f.x))
             {
                 if (trimFlakes && remainingFlakes > (size_t)wanted) { removeFlakes[i] = 1; remainingFlakes--; }
                 else Reset(f);
@@ -1926,6 +2019,7 @@ static LRESULT CALLBACK ControlProc(HWND h, UINT msg, WPARAM w, LPARAM l)
         switch (msg)
         {
         case WM_TRAY: if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_LBUTTONUP) app->ShowMenu(); return 0;
+        case WM_DISPLAYCHANGE: case WM_DPICHANGED: app->layoutDirty = true; return 0;
         case WM_HOTKEY: if (w == 1) app->ShowMenu(); else DestroyWindow(h); return 0;
         case WM_ENTERMENULOOP: SetTimer(h, 1, 15, nullptr); return 0;   // keep snowing while the menu is open
         case WM_EXITMENULOOP: KillTimer(h, 1); return 0;
